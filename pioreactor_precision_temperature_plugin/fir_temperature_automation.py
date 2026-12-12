@@ -65,7 +65,7 @@ __plugin_author__ = "Pioreactor"
 __plugin_summary__ = (
     "Replaces temperature automation with FIR MLX/ambient/PCB estimation and thermostat bias trim."
 )
-__plugin_version__ = "0.2.14"
+__plugin_version__ = "0.2.16"
 
 
 TEMPERATURE_FIR_DEVICE = "temperature_fir"
@@ -420,10 +420,9 @@ class TemperatureAutomationJobFIR(AutomationJob):
         return obj_temp, amb_temp
 
     def _compute_unlagged_temperature(
-        self, mlx_object_temp: float, mlx_ambient_temp: float, pcb_temp: float
+        self, mlx_object_temp: float, mlx_ambient_temp: float, pcb_temp: float, volume_ml: float
     ) -> float:
         est = self.estimator
-        volume_ml = bioreactor.get_bioreactor_value(self.experiment, "current_volume_ml")
         volume_correction = est.k_vol * (volume_ml - est.volume_ref_ml)
         return (
             est.w_obj * mlx_object_temp
@@ -434,7 +433,7 @@ class TemperatureAutomationJobFIR(AutomationJob):
             + est.user_bias_c
         )
 
-    def _apply_lag(self, unlagged_temp: float) -> float:
+    def _apply_lag(self, unlagged_temp: float, volume_ml: float) -> float:
         now = time.monotonic()
 
         if self._liquid_temperature_estimate is None or self._last_sample_monotonic is None:
@@ -443,8 +442,11 @@ class TemperatureAutomationJobFIR(AutomationJob):
             return unlagged_temp
 
         dt = max(0.001, now - self._last_sample_monotonic)
-        tau_s = max(0.001, self.estimator.tau_s)
-        alpha = 1.0 - math.exp(-dt / tau_s)
+        # tau_s is the lag at the reference volume. An empty vial has no liquid lag to infer.
+        tau_s = self.estimator.tau_s
+        if volume_ml > 0:
+            tau_s *= volume_ml / self.estimator.volume_ref_ml
+        alpha = 1.0 - math.exp(-dt / max(0.001, tau_s))
 
         self._liquid_temperature_estimate = self._liquid_temperature_estimate + alpha * (
             unlagged_temp - self._liquid_temperature_estimate
@@ -469,8 +471,11 @@ class TemperatureAutomationJobFIR(AutomationJob):
         mlx_object_temp, mlx_ambient_temp = reading
 
         try:
-            unlagged = self._compute_unlagged_temperature(mlx_object_temp, mlx_ambient_temp, pcb_temp)
-            inferred_temperature = self._apply_lag(unlagged)
+            volume_ml = bioreactor.get_bioreactor_value(self.experiment, "current_volume_ml")
+            unlagged = self._compute_unlagged_temperature(
+                mlx_object_temp, mlx_ambient_temp, pcb_temp, volume_ml
+            )
+            inferred_temperature = self._apply_lag(unlagged, volume_ml)
 
             self.temperature = structs.Temperature(
                 temperature=round(inferred_temperature, 3),

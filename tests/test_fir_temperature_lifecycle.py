@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import math
 from threading import Event
 from threading import Thread
 from types import SimpleNamespace
@@ -74,6 +75,7 @@ def isolated_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
         self.experiment = experiment
         self.logger = Mock()
         self.pub_client = Mock()
+        self.pub_client.publish.return_value.rc = 0
         self.state = self.INIT
         self._shutdown_started = False
         self._is_cleaned_up = False
@@ -223,6 +225,30 @@ def test_safety_disable_while_paused_stays_off_on_resume(
     assert job.heater_duty_cycle == 0.0
 
 
+def test_inference_tracks_current_volume_without_resetting_lag(
+    job: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter([0.0, 9.0, 18.0, 27.0, 36.0])
+    monkeypatch.setattr(fta, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    job._liquid_temperature_estimate = None
+    job._last_sample_monotonic = None
+    job._read_mlx = Mock(return_value=(20.0, 20.0))
+    job.estimator.user_bias_c = 0.5
+    job.estimator.k_vol = 0.1
+    fta.bioreactor.set_bioreactor_value(job.experiment, "current_volume_ml", 25.0)
+    job.infer_temperature()
+    expected = 20.5
+    assert job.temperature.temperature == expected
+
+    job._read_mlx.return_value = (30.0, 20.0)
+    for volume, tau in [(15.0, 54.0), (30.0, 108.0), (25.0, 90.0), (0.0, 90.0)]:
+        fta.bioreactor.set_bioreactor_value(job.experiment, "current_volume_ml", volume)
+        job.infer_temperature()
+        target = 30.5 + 0.1 * (volume - 25.0)
+        expected += (1.0 - math.exp(-9.0 / tau)) * (target - expected)
+        assert job.temperature.temperature == round(expected, 3)
+
+
 def test_temperature_execution_uses_shared_error_handling(job: Any) -> None:
     def fail() -> None:
         raise RuntimeError("control failed")
@@ -234,7 +260,7 @@ def test_temperature_execution_uses_shared_error_handling(job: Any) -> None:
 
 
 def test_temperature_execution_does_not_overlap(job: Any) -> None:
-    job.execute = Mock()
+    job.execute = Mock(return_value=None)
     with job._automation_execution_lock:
         publish_temperature(job)
     job.execute.assert_not_called()

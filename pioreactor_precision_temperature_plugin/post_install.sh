@@ -15,6 +15,11 @@ cp "$SOURCE_FILE" "$TARGET_FILE"
 echo "Seeded estimator to $TARGET_FILE"
 
 if command -v pio >/dev/null 2>&1; then
+  active="$(pio cache view active_estimators temperature_fir)"
+  if [[ -n "$active" ]]; then
+    echo "Keeping active estimator: $active"
+    exit 0
+  fi
   pio estimators set-active --device temperature_fir --name "$ESTIMATOR_NAME"
   echo "Set active estimator for temperature_fir to $ESTIMATOR_NAME"
 else

@@ -24,10 +24,9 @@ def test_compute_unlagged_temperature_includes_volume_and_bias() -> None:
         volume_ref_ml=25.0,
         user_bias_c=-0.3,
     )
-    job.experiment = "test_compute_unlagged_temperature_includes_volume_and_bias"
-    fta.bioreactor.set_bioreactor_value(job.experiment, "current_volume_ml", 30.0)
-
-    result = job._compute_unlagged_temperature(mlx_object_temp=40.0, mlx_ambient_temp=20.0, pcb_temp=30.0)
+    result = job._compute_unlagged_temperature(
+        mlx_object_temp=40.0, mlx_ambient_temp=20.0, pcb_temp=30.0, volume_ml=30.0
+    )
 
     expected = 0.6 * 40.0 + 0.2 * 20.0 + 0.1 * 30.0 + 1.5 + 0.05 * (30.0 - 25.0) - 0.3
     assert result == pytest.approx(expected)
@@ -35,15 +34,15 @@ def test_compute_unlagged_temperature_includes_volume_and_bias() -> None:
 
 def test_apply_lag_initializes_and_smooths(monkeypatch: pytest.MonkeyPatch) -> None:
     job: Any = object.__new__(fta.TemperatureAutomationJobFIR)
-    job.estimator = SimpleNamespace(tau_s=5.0)
+    job.estimator = SimpleNamespace(tau_s=5.0, volume_ref_ml=20.0)
     job._liquid_temperature_estimate = None
     job._last_sample_monotonic = None
 
     monotonic_values = iter([100.0, 103.0])
     monkeypatch.setattr(fta.time, "monotonic", lambda: next(monotonic_values))
 
-    first = job._apply_lag(30.0)
-    second = job._apply_lag(40.0)
+    first = job._apply_lag(30.0, volume_ml=20.0)
+    second = job._apply_lag(40.0, volume_ml=20.0)
 
     expected_alpha = 1.0 - math.exp(-(3.0 / 5.0))
     expected_second = 30.0 + expected_alpha * (40.0 - 30.0)
@@ -158,26 +157,6 @@ def test_setup_mlx_driver_raises_clear_error_when_address_missing(
         job._setup_mlx_driver(address=0x3A)
 
     assert "MLX90632 not found at address 0x3A" in str(e.value)
-
-
-def test_compute_unlagged_temperature_uses_current_persisted_volume() -> None:
-    job: Any = object.__new__(fta.TemperatureAutomationJobFIR)
-    job.experiment = "test_compute_unlagged_temperature_uses_current_persisted_volume"
-    job.estimator = SimpleNamespace(
-        w_obj=1.0,
-        w_amb=0.0,
-        w_pcb=0.0,
-        c=0.0,
-        k_vol=0.1,
-        volume_ref_ml=25.0,
-        user_bias_c=0.0,
-    )
-
-    fta.bioreactor.set_bioreactor_value(job.experiment, "current_volume_ml", 30.0)
-    assert job._compute_unlagged_temperature(37.0, 24.0, 25.0) == pytest.approx(37.5)
-
-    fta.bioreactor.set_bioreactor_value(job.experiment, "current_volume_ml", 20.0)
-    assert job._compute_unlagged_temperature(37.0, 24.0, 25.0) == pytest.approx(36.5)
 
 
 def trim_context() -> Any:

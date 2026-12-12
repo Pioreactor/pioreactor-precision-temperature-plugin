@@ -20,10 +20,22 @@ The plugin `post_install.sh` script will:
 
 1. Copy `fir_temperature_estimator_linear_mlx_ambient_pcb_v1.yaml` into:
    `$DOT_PIOREACTOR/storage/estimators/temperature_fir/`
-2. Set it active using:
-   `pio estimators set-active --device temperature_fir --name fir_temperature_estimator_linear_mlx_ambient_pcb_v1`
+2. Activate it if no FIR estimator is active. Upgrading keeps the selected estimator and its bias trim.
 
 If `DOT_PIOREACTOR` is not set, it defaults to `$HOME/.pioreactor`.
+
+## Volume-dependent temperature response
+
+Starting in 0.2.16, the FIR filter reads the experiment's current volume once per
+sample. Its time constant is `tau_s × current_volume_ml / volume_ref_ml`. The
+default remains 90 seconds at 25 mL. At zero volume it uses the reference time
+constant. Changing volume preserves the previous estimate.
+
+Existing estimator files use the same rule. The additive `k_vol` correction and
+`user_bias_c` still apply separately. Check that the recorded volume matches the
+actual volume. This change was evaluated offline on constant-volume recordings
+at 15, 22, 25 and 30 mL. Results varied by unit, and changing volumes have only
+been tested in software.
 
 ## Configuration defaults
 
