@@ -38,17 +38,19 @@ from pioreactor.calibrations.session_flow import StepRegistry
 from pioreactor.calibrations.session_flow import steps
 from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import CalibrationStep
+from pioreactor.calibrations.structured_session import load_calibration_session
 from pioreactor.calibrations.structured_session import utc_iso_timestamp
 from pioreactor.config import config
 from pioreactor.estimators import ESTIMATOR_PATH
-from pioreactor.pubsub import post_into
+from pioreactor.pubsub import get_from_unit
+from pioreactor.pubsub import post_into_unit
 from pioreactor.pubsub import subscribe
 from pioreactor.utils import clamp
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils import whoami
-from pioreactor.utils.networking import resolve_to_address
+from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.pwm import PWM
 from pioreactor.utils.streaming_calculations import PID
 from pioreactor.utils.timing import current_utc_datestamp
@@ -694,84 +696,69 @@ def _load_active_fir_estimator() -> FIRTemperatureEstimator:
     return yaml_decode(estimator_path.read_bytes(), type=FIRTemperatureEstimator)
 
 
-def _unit_api_address() -> str:
-    return resolve_to_address(get_unit_name())
-
-
-def _start_bias_trim_heating(session_id: str, target_temperature: float) -> str:
-    experiment = get_testing_experiment_name()
-    job_source = f"fir_bias_trim_{session_id}"
-
-    payload = {
-        "args": [],
-        "options": {
-            "automation_name": "thermostat",
-            "target_temperature": target_temperature,
-        },
-        "env": {
-            "EXPERIMENT": experiment,
-            "JOB_SOURCE": job_source,
-        },
-        "config_overrides": [],
-    }
-
-    response = post_into(
-        _unit_api_address(),
-        "/unit_api/jobs/run/job_name/temperature_automation",
-        json=payload,
-        timeout=8,
-    )
-
+def _submit_trim_task(endpoint: str, payload: dict[str, t.Any]) -> None:
+    """A 202 only queues the command. Check its terminal result before starting the next job."""
+    unit = get_unit_name()
+    response = post_into_unit(unit, endpoint, json=payload, timeout=8)
     if not response.ok:
-        raise RuntimeError(f"Unable to start temperature automation: {response.status_code}")
+        raise ValueError(f"Job request failed with HTTP {response.status_code}.")
 
-    return job_source
+    result_path = response.json()["result_url_path"]
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        response = get_from_unit(unit, result_path, timeout=3)
+        response.raise_for_status()
+        task = response.json()
+        match task:
+            case {"status": "pending" | "running"}:
+                time.sleep(0.1)
+            case {"status": "succeeded", "result": True | {"ok": True}}:
+                return
+            case {"status": "succeeded", "result": {"error": str(error)}}:
+                # A completed worker task can still report a failed process launch.
+                raise ValueError(error)
+            case _:
+                raise ValueError(task.get("error") or "Job request failed.")
+    raise TimeoutError("Timed out waiting for the job request to finish.")
 
 
-def _start_bias_trim_stirring(session_id: str) -> str:
-    experiment = get_testing_experiment_name()
-    job_source = f"fir_bias_trim_{session_id}"
+def _running_trim_jobs(job_source: str) -> set[str]:
+    # A crashed process can leave an open history row. Check its current ID, too.
+    with JobManager() as jobs:
+        return {
+            name
+            for job_id, name, _, source, *_ in jobs.list_job_history(running_only=True)
+            if source == job_source and jobs.get_running_job_id(name) == job_id
+        }
 
-    payload = {
-        "args": [],
-        "options": {},
-        "env": {
-            "EXPERIMENT": experiment,
-            "JOB_SOURCE": job_source,
+
+def _start_bias_trim_job(data: t.Mapping[str, t.Any], job: str, options: dict[str, t.Any]) -> None:
+    source = data["job_source"]
+    _submit_trim_task(
+        f"/unit_api/jobs/run/job_name/{job}",
+        {
+            "args": [],
+            "options": options,
+            "env": {"EXPERIMENT": data["experiment"], "JOB_SOURCE": source},
+            "config_overrides": [],
         },
-        "config_overrides": [],
-    }
-
-    response = post_into(
-        _unit_api_address(),
-        "/unit_api/jobs/run/job_name/stirring",
-        json=payload,
-        timeout=8,
     )
-
-    if not response.ok:
-        raise RuntimeError(f"Unable to start stirring: {response.status_code}")
-
-    return job_source
-
-
-def _stop_job_by_source(job_source: str) -> None:
-    response = post_into(
-        _unit_api_address(),
-        "/unit_api/jobs/stop",
-        json={"job_source": job_source},
-        timeout=8,
-    )
-    if not response.ok:
-        raise ValueError(f"Unable to stop trim jobs: {response.status_code}")
 
 
 def _stop_bias_trim_jobs(data: t.Mapping[str, t.Any]) -> None:
     job_source = data.get("job_source")
     if job_source is None:
         return
-    assert isinstance(job_source, str)
-    _stop_job_by_source(job_source)
+    try:
+        _submit_trim_task("/unit_api/jobs/stop", {"job_source": job_source})
+        # The stop task sends a signal. Wait for resource cleanup before reporting success.
+        deadline = time.monotonic() + 8.0
+        while _running_trim_jobs(job_source):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Trim jobs are still running.")
+            time.sleep(0.1)
+    except Exception as e:
+        raise ValueError(f"Unable to stop trim jobs: {e}") from e
 
 
 def _fetch_current_temperature(unit: str, experiment: str) -> structs.Temperature | None:
@@ -821,6 +808,18 @@ def _mark_failed_and_stop(ctx: SessionContext, error_message: str) -> None:
     ctx.session.status = "failed"
     ctx.session.error = error_message
     ctx.session.step_id = "ended"
+
+
+def _check_trim_jobs(ctx: SessionContext) -> bool:
+    try:
+        missing = {"stirring", "temperature_automation"} - _running_trim_jobs(ctx.data["job_source"])
+    except Exception as e:
+        _mark_failed_and_stop(ctx, f"Unable to check trim jobs: {e}")
+        return False
+    if missing:
+        _mark_failed_and_stop(ctx, f"Trim jobs stopped unexpectedly: {', '.join(sorted(missing))}.")
+        return False
+    return True
 
 
 def _default_bias_trim_name(base_estimator_name: str) -> str:
@@ -888,20 +887,29 @@ class BiasTrimTargetStep(SessionStep):
         ctx.data["target_temperature"] = target_temperature
 
         if "job_source" not in ctx.data:
+            # Record ownership before sending either request, including on a lost response.
+            ctx.data["job_source"] = f"fir_bias_trim_{ctx.session.session_id}"
             try:
-                ctx.data["job_source"] = _start_bias_trim_stirring(ctx.session.session_id)
+                _start_bias_trim_job(ctx.data, "stirring", {})
+                current = load_calibration_session(ctx.session.session_id)
+                if current is not None and current.status == "aborted":
+                    # The session executor handles cleanup when it observes the abort.
+                    return None
+                if "stirring" not in _running_trim_jobs(ctx.data["job_source"]):
+                    raise ValueError("`stirring` is not running for this trim.")
+                _start_bias_trim_job(
+                    ctx.data,
+                    "temperature_automation",
+                    {"automation_name": "thermostat", "target_temperature": target_temperature},
+                )
             except Exception as e:
-                _mark_failed_and_stop(ctx, f"Unable to start stirring for bias trim: {e}")
+                _mark_failed_and_stop(ctx, f"Unable to start bias trim: {e}")
                 return None
 
-            try:
-                js = _start_bias_trim_heating(ctx.session.session_id, target_temperature)
-                assert ctx.data["job_source"] == js
-                ctx.data["stabilization_started_at_ts"] = _now_ts()
-            except Exception as e:
-                _mark_failed_and_stop(ctx, f"Unable to start thermostat for bias trim: {e}")
-                return None
-
+        # Stirring can exit while the thermostat is starting. Verify the pair together.
+        if not _check_trim_jobs(ctx):
+            return None
+        ctx.data["stabilization_started_at_ts"] = _now_ts()
         return BiasTrimStabilizeStep()
 
 
@@ -950,6 +958,8 @@ class BiasTrimStabilizeStep(SessionStep):
             _mark_failed_and_stop(ctx, "Timed out waiting for stable temperature (90 minutes).")
             return False
 
+        if not _check_trim_jobs(ctx):
+            return False
         reading = _fetch_current_temperature(str(ctx.data["unit"]), str(ctx.data["experiment"]))
         now = _now_ts()
         history = ctx.data.get("stability_history", [])
@@ -1004,6 +1014,8 @@ class BiasTrimProbeStep(SessionStep):
         )
 
     def advance(self, ctx: SessionContext) -> SessionStep | None:
+        if not _check_trim_jobs(ctx):
+            return None
         measured_temperature = ctx.inputs.float("measured_temperature")
         if not math.isfinite(measured_temperature):
             raise ValueError("Enter a finite measured temperature.")

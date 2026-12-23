@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
+from collections.abc import Iterator
+from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
 from typing import Any
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
+from pioreactor.utils.job_manager import JobManager
 
 from pioreactor_precision_temperature_plugin import fir_temperature_automation as fta
 
@@ -176,6 +181,8 @@ def poll_temperature(
 ) -> bool:
     from datetime import datetime, timezone
 
+    ctx.data["job_source"] = "test-source"
+    monkeypatch.setattr(fta, "_running_trim_jobs", lambda _: {"stirring", "temperature_automation"})
     monkeypatch.setattr(fta, "_now_ts", lambda: timestamp + age)
     monkeypatch.setattr(
         fta,
@@ -275,31 +282,135 @@ def test_on_session_abort_uses_shared_stop_flow(monkeypatch: pytest.MonkeyPatch)
     ]
 
 
-def test_bias_trim_target_step_starts_stirring_before_heating(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def trim_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[JobManager]:
+    monkeypatch.setitem(fta.config["storage"], "temporary_cache", str(tmp_path / "jobs.sqlite"))
+    with JobManager() as jobs:
+        yield jobs
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        (None, None),
+        ("stirring", "stirring already running"),
+        ("temperature_automation", "temperature_automation already running"),
+        ("foreign_stirring", "stirring"),
+        ("lost_stirring", "stirring"),
+        ("spawn_error", "Spawn failed"),
+    ],
+)
+def test_trim_awaits_each_start_and_cleans_up_on_failure(
+    monkeypatch: pytest.MonkeyPatch, trim_jobs: JobManager, failure: str | None, error: str | None
+) -> None:
     calls: list[str] = []
+    source = "fir_bias_trim_session-123"
+    pending = True
 
-    def fake_start_stirring(_session_id: str) -> str:
-        calls.append("stirring")
-        return "ABC"
+    def register(job: str, owner: str) -> int:
+        return trim_jobs.register_and_set_running(
+            "unit-test", "exp-test", job, owner, os.getpid(), "leader", False
+        )
 
-    def fake_start_heating(_session_id: str, _target: float) -> str:
-        calls.append("heating")
-        return "ABC"
+    unrelated = register("stirring" if failure == "foreign_stirring" else "monitor", "other")
 
-    monkeypatch.setattr(fta, "_start_bias_trim_stirring", fake_start_stirring)
-    monkeypatch.setattr(fta, "_start_bias_trim_heating", fake_start_heating)
+    def response(data: object, status: int = 200) -> Any:
+        return SimpleNamespace(ok=True, status_code=status, json=lambda: data, raise_for_status=lambda: None)
 
-    ctx: Any = SimpleNamespace(
-        data={},
-        inputs=SimpleNamespace(float=lambda _key: 37.0),
-        session=SimpleNamespace(session_id="session-123"),
-    )
+    def submit(unit: str, endpoint: str, json: dict, timeout: float) -> Any:
+        nonlocal pending
+        assert not calls or not pending  # no fire-and-forget start or stop
+        pending = True
+        job = endpoint.split("/")[-1]
+        calls.append(job)
+        if job == "stop":
+            assert json == {"job_source": source}
+        else:
+            assert json["env"] == {"EXPERIMENT": "exp-test", "JOB_SOURCE": source}
+            if job == "temperature_automation":
+                assert json["options"] == {"automation_name": "thermostat", "target_temperature": 37.0}
+        return response({"result_url_path": f"/unit_api/task_results/{job}"}, 202)
 
+    def poll(unit: str, endpoint: str, timeout: float) -> Any:
+        nonlocal pending
+        if pending:
+            pending = False
+            return response({"status": "pending"}, 202)
+        job = endpoint.split("/")[-1]
+        if job == failure:
+            return response({"status": "failed", "error": f"{job} already running"})
+        if job == "stop" or (job == "temperature_automation" and failure == "lost_stirring"):
+            for job_id, _, _, owner, *_ in trim_jobs.list_job_history(running_only=True):
+                if owner == source:
+                    trim_jobs.set_not_running(job_id)
+            if job == "stop":
+                return response({"status": "succeeded", "result": True})
+        if job == "temperature_automation" and failure == "spawn_error":
+            return response({"status": "succeeded", "result": {"ok": False, "error": "Spawn failed"}})
+        if job != "stirring" or failure != "foreign_stirring":
+            register(job, source)
+        return response({"status": "succeeded", "result": {"ok": True}})
+
+    monkeypatch.setattr(fta, "post_into_unit", submit)
+    monkeypatch.setattr(fta, "get_from_unit", poll)
+    monkeypatch.setattr(fta, "load_calibration_session", lambda _id: None)
+    monkeypatch.setattr(fta.time, "sleep", lambda _duration: None)
+    ctx = trim_context()
+    ctx.session.session_id = "session-123"
+    ctx.inputs = SimpleNamespace(float=lambda _key: 37.0)
     next_step = fta.BiasTrimTargetStep().advance(ctx)
+    assert ctx.data["job_source"] == source
+    if error:
+        assert next_step is None
+        assert ctx.session.status == "failed"
+        assert error in ctx.session.error
+        if failure in ("stirring", "foreign_stirring"):
+            assert calls == ["stirring", "stop"]
+        else:
+            assert calls == ["stirring", "temperature_automation", "stop"]
+        assert [job_id for _, _, job_id in trim_jobs.list_jobs()] == [unrelated]
+    else:
+        assert calls == ["stirring", "temperature_automation"]
+        assert isinstance(next_step, fta.BiasTrimStabilizeStep)
 
-    assert calls == ["stirring", "heating"]
-    assert ctx.data["job_source"] == "ABC"
-    assert isinstance(next_step, fta.BiasTrimStabilizeStep)
+
+def test_trim_ignores_stale_registrations(monkeypatch: pytest.MonkeyPatch, trim_jobs: JobManager) -> None:
+    trim_jobs.register_and_set_running(
+        "unit-test", "exp-test", "stirring", "trim", os.getpid(), "leader", False
+    )
+    monkeypatch.setattr(JobManager, "get_running_job_id", lambda self, name: None)
+    assert not fta._running_trim_jobs("trim")
+
+
+def test_abort_during_stirrer_start_does_not_start_heating(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = Mock()
+    monkeypatch.setattr(fta, "_start_bias_trim_job", start)
+    monkeypatch.setattr(fta, "load_calibration_session", lambda _id: SimpleNamespace(status="aborted"))
+    ctx = trim_context()
+    ctx.session.session_id = "session-123"
+    ctx.inputs = SimpleNamespace(float=lambda _key: 37.0)
+    assert fta.BiasTrimTargetStep().advance(ctx) is None
+    start.assert_called_once_with(ctx.data, "stirring", {})
+
+
+@pytest.mark.parametrize("survivor", ["stirring", "temperature_automation"])
+@pytest.mark.parametrize(
+    "step", [fta.BiasTrimTargetStep(), fta.BiasTrimStabilizeStep(), fta.BiasTrimProbeStep()]
+)
+def test_lost_trim_job_stops_its_partner_before_accepting_more_readings(
+    monkeypatch: pytest.MonkeyPatch, survivor: str, step: fta.SessionStep
+) -> None:
+    ctx = trim_context()
+    ctx.data["job_source"] = "this-trim"
+    ctx.inputs = SimpleNamespace(float=lambda _key: 37.0)
+    monkeypatch.setattr(fta, "_now_ts", lambda: 1001.0)
+    monkeypatch.setattr(fta, "_running_trim_jobs", lambda source: {survivor})
+    monkeypatch.setattr(fta, "_fetch_current_temperature", lambda *_: pytest.fail("Used a partial trim"))
+    stop = Mock()
+    monkeypatch.setattr(fta, "_stop_bias_trim_jobs", stop)
+    assert step.advance(ctx) is None
+    assert ctx.session.status == "failed"
+    stop.assert_called_once_with(ctx.data)
 
 
 def test_start_temperature_automation_drops_skip_first_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -405,6 +516,7 @@ def test_bias_trim_probe_step_ui_uses_store_estimator(
     )
     monkeypatch.setattr(fta, "_load_active_fir_estimator", lambda: base)
     monkeypatch.setattr(fta, "_default_bias_trim_name", lambda _name: "trimmed-estimator")
+    monkeypatch.setattr(fta, "_running_trim_jobs", lambda _: {"stirring", "temperature_automation"})
     monkeypatch.setattr(fta, "get_unit_name", lambda: "unit-test")
     from datetime import datetime, timezone
 
@@ -488,6 +600,7 @@ def test_bias_trim_probe_step_uses_store_estimator_even_if_mode_cli(
     )
     monkeypatch.setattr(fta, "_load_active_fir_estimator", lambda: base)
     monkeypatch.setattr(fta, "_default_bias_trim_name", lambda _name: "trimmed-estimator")
+    monkeypatch.setattr(fta, "_running_trim_jobs", lambda _: {"stirring", "temperature_automation"})
     monkeypatch.setattr(fta, "get_unit_name", lambda: "unit-test")
     from datetime import datetime, timezone
 
@@ -563,8 +676,8 @@ def test_probe_outside_target_range_stays_on_form(monkeypatch: pytest.MonkeyPatc
 def test_real_session_waits_then_prompts_without_stopping_control(monkeypatch: pytest.MonkeyPatch) -> None:
     from pioreactor.calibrations.session_flow import advance_session, get_session_step
 
-    monkeypatch.setattr(fta, "_start_bias_trim_stirring", lambda _id: "source")
-    monkeypatch.setattr(fta, "_start_bias_trim_heating", lambda _id, _target: "source")
+    monkeypatch.setattr(fta, "_start_bias_trim_job", Mock())
+    monkeypatch.setattr(fta, "_running_trim_jobs", lambda _: {"stirring", "temperature_automation"})
     monkeypatch.setattr(fta, "_stop_bias_trim_jobs", lambda _data: pytest.fail("Stopped before measurement"))
     monkeypatch.setattr(fta, "_now_ts", lambda: 1000.0)
     session = fta.start_fir_temperature_bias_trim_session(fta.TEMPERATURE_FIR_DEVICE)
@@ -598,10 +711,27 @@ def test_probe_rejects_stale_reading_without_saving(monkeypatch: pytest.MonkeyPa
 
 
 def test_stop_request_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fta, "_unit_api_address", lambda: "localhost")
-    monkeypatch.setattr(fta, "post_into", lambda *args, **kwargs: SimpleNamespace(ok=False, status_code=500))
+    monkeypatch.setattr(
+        fta, "post_into_unit", lambda *args, **kwargs: SimpleNamespace(ok=False, status_code=500)
+    )
     with pytest.raises(ValueError, match="Unable to stop trim jobs"):
         fta._stop_bias_trim_jobs({"job_source": "trim-session"})
+
+
+@pytest.mark.parametrize("still_running", [False, True])
+def test_trim_stop_waits_for_job_exit(monkeypatch: pytest.MonkeyPatch, still_running: bool) -> None:
+    jobs = {"stirring"}
+    running = Mock(side_effect=[jobs, jobs if still_running else set()])
+    monkeypatch.setattr(fta, "_submit_trim_task", Mock())
+    monkeypatch.setattr(fta, "_running_trim_jobs", running)
+    monkeypatch.setattr(fta.time, "monotonic", Mock(side_effect=[0.0, 1.0, 8.0]))
+    monkeypatch.setattr(fta.time, "sleep", lambda _duration: None)
+    if still_running:
+        with pytest.raises(ValueError, match="Trim jobs are still running"):
+            fta._stop_bias_trim_jobs({"job_source": "trim-session"})
+    else:
+        fta._stop_bias_trim_jobs({"job_source": "trim-session"})
+    assert running.call_count == 2
 
 
 def test_timeout_remains_terminal_if_cleanup_fails(monkeypatch: pytest.MonkeyPatch) -> None:
