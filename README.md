@@ -37,6 +37,17 @@ actual volume. This change was evaluated offline on constant-volume recordings
 at 15, 22, 25 and 30 mL. Results varied by unit, and changing volumes have only
 been tested in software.
 
+The one-point trim wizard runs its jobs in a separate test experiment. It reads
+`current_volume_ml` from that experiment, falling back to `[bioreactor]` →
+`initial_volume_ml` when no volume is stored. Editing the assigned experiment's
+volume leaves the test experiment's volume unchanged.
+
+For example, with the default estimator, a trim at a recorded 15 mL uses a
+54-second filter time constant. An assigned experiment at 22.5 mL uses 81 seconds.
+The estimate can therefore respond faster during trim even with the same vial.
+These times describe the filter response. The two-minute stability check stays
+the same.
+
 ## Configuration defaults
 
 ```ini
