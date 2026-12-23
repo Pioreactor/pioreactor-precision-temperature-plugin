@@ -161,6 +161,144 @@ def test_inference_keeps_heater_running(job: Any) -> None:
     assert job.pwm.writes == writes_before
 
 
+@pytest.mark.parametrize("target", ["nan", "inf", "-inf"])
+def test_nonfinite_thermostat_target_is_rejected(target: str) -> None:
+    thermostat = object.__new__(fta.Thermostat)
+    with pytest.raises(ValueError, match="finite"):
+        thermostat.set_target_temperature(target)
+
+
+@pytest.mark.parametrize("invalid", [math.nan, math.inf, -math.inf])
+def test_invalid_heater_command_cuts_power(job: Any, invalid: float) -> None:
+    job.update_heater(40)
+    with pytest.raises(ValueError, match="finite"):
+        job.update_heater(invalid)
+    assert job.pwm.writes[-1] == 0
+
+
+@pytest.mark.parametrize("fault", ["mlx", "pcb", "volume", "estimate", "control"])
+def test_failed_sample_stops_heating(job: Any, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    job.update_heater(40.0)
+    if fault == "mlx":
+        job._read_mlx = Mock(side_effect=OSError("sensor disconnected"))
+    elif fault == "pcb":
+        job.read_heating_pcb_temperature = Mock(side_effect=fta.exc.HardwareNotFoundError("no PCB"))
+    elif fault == "volume":
+        monkeypatch.setattr(fta.bioreactor, "get_bioreactor_value", Mock(side_effect=ValueError("volume")))
+    elif fault == "estimate":
+        job._compute_unlagged_temperature = Mock(return_value=math.nan)
+    else:
+        job.execute = Mock(side_effect=RuntimeError("control failed"))
+    job.infer_temperature()
+    assert job.pwm.writes[-1] == job.heater_duty_cycle == 0
+    job.update_heater(10)
+    assert job.pwm.writes[-1] == 0
+    assert job.logger.error.called
+
+
+def test_missing_samples_stop_heating_until_fresh_data(job: Any) -> None:
+    job.update_heater(40)
+    job.mlx_driver.data_ready = False
+    job.infer_temperature()  # Polls and the 1 Hz sensor need not be in phase.
+    assert job.heater_duty_cycle == 40
+    job._last_sample_monotonic -= 5
+    job.infer_temperature()
+    assert job.pwm.writes[-1] == job.heater_duty_cycle == 0
+    job.set_state(job.SLEEPING)
+    job.set_state(job.READY)
+    assert job.pwm.writes[-1] == 0
+    job.mlx_driver.data_ready = True
+    job.infer_temperature()
+    job.update_heater_with_delta(2.5)
+    assert job.pwm.writes[-1] == 2.5
+
+
+def test_long_pause_does_not_restore_stale_power(job: Any) -> None:
+    job.update_heater(50)
+    job.set_state(job.SLEEPING)
+    job._last_sample_monotonic -= 60
+    job.set_state(job.READY)
+    assert job.pwm.writes[-1] == 0
+    job.infer_temperature()
+    job.update_heater_with_delta(2.5)
+    assert job.pwm.writes[-1] == 2.5
+
+
+def test_independent_pcb_timer_cuts_power_if_sampling_stops(job: Any) -> None:
+    job.update_heater(40)
+    job._last_sample_monotonic -= 25
+    job.read_external_temperature_timer.function()
+    assert job.pwm.writes[-1] == 0
+
+
+def test_fault_during_inference_wins_over_inflight_reading(job: Any) -> None:
+    job.update_heater(40)
+    job.blink_error_code = Mock()
+
+    def late_estimate(*args: float) -> float:
+        # The independent safety timer gets a more recent, unsafe reading.
+        job._check_if_exceeds_max_temp(job.MAX_TEMP_TO_DISABLE_HEATING + 0.1)
+        return 23.0
+
+    def demand_heat() -> None:
+        job.update_heater_with_delta(2.5)
+
+    job._compute_unlagged_temperature = late_estimate
+    job.execute = demand_heat
+    job.infer_temperature()
+    assert job.pwm.writes[-1] == 0
+
+
+def test_pause_reports_sleep_only_after_heater_is_off(job: Any) -> None:
+    job.update_heater(40)
+    observed: list[float] = []
+
+    def at_state_change(name: str) -> None:
+        if name == "state":
+            observed.append(job.pwm.writes[-1])
+
+    job.published_settings["state"] = {"datatype": "string", "settable": True}
+    job._publish_setting = at_state_change
+    job.set_state(job.SLEEPING)
+    assert observed == [0]
+
+
+@pytest.mark.parametrize(("pcb", "maximum"), [(55.0, 39.86), (65.0, 0.0)])
+def test_thermostat_cannot_undo_pcb_protection(
+    job: Any, monkeypatch: pytest.MonkeyPatch, pcb: float, maximum: float
+) -> None:
+    monkeypatch.setattr(
+        fta,
+        "get_pioreactor_model",
+        lambda: SimpleNamespace(
+            max_temp_to_reduce_heating=50, max_temp_to_disable_heating=60, max_temp_to_shutdown=70
+        ),
+    )
+    job.blink_error_code = Mock()
+    job.read_heating_pcb_temperature = lambda: job._check_if_exceeds_max_temp(pcb)
+    job.update_heater(40)
+
+    def cold_liquid() -> None:
+        job.update_heater_with_delta(2.5)
+
+    job.execute = cold_liquid
+    job.infer_temperature()
+    assert job.pwm.writes[-1] == job.heater_duty_cycle == maximum
+    job.update_heater(80)
+    assert job.pwm.writes[-1] == maximum
+    pcb = 30
+    job.infer_temperature()
+    assert job.pwm.writes[-1] == maximum + 2.5
+
+
+def test_pwm_stops_before_telemetry_even_if_broker_fails(job: Any) -> None:
+    job.update_heater(40)
+    job._publish_setting = Mock(side_effect=RuntimeError("broker disconnected"))
+    with pytest.raises(RuntimeError, match="broker disconnected"):
+        job.update_heater(0)
+    assert job.pwm.writes[-1] == 0
+
+
 def test_heater_resumes_requested_power_after_pause(job: Any) -> None:
     # Ported from core's temperature automation tests.
     job.update_heater(30.0)
@@ -301,6 +439,8 @@ def test_inflight_execution_cannot_heat_while_sleeping(job: Any) -> None:
 
 def test_disconnect_drains_execution_and_prevents_reheating(job: Any) -> None:
     entered, release, disconnected = Event(), Event(), Event()
+    job.update_heater(30)
+    job.pwm.writes.clear()
 
     def execute() -> None:
         entered.set()
@@ -319,6 +459,7 @@ def test_disconnect_drains_execution_and_prevents_reheating(job: Any) -> None:
         assert entered.wait(2.0)
         stopper.start()
         assert job._automation_stopping.wait(2.0)
+        assert job.pwm.writes[-1] == 0
         assert not disconnected.is_set()
     finally:
         release.set()

@@ -28,6 +28,7 @@ from pioreactor import exc
 from pioreactor import hardware
 from pioreactor import structs
 from pioreactor import types as pt
+from pioreactor.automations import events
 from pioreactor.automations.base import AutomationJob
 from pioreactor.calibrations.registry import CalibrationProtocol
 from pioreactor.calibrations.session_flow import fields
@@ -125,6 +126,7 @@ class TemperatureAutomationJobFIR(AutomationJob):
 
     latest_temperature = None
     previous_temperature = None
+    _heater_limit_revision = 0
 
     @classproperty
     def MAX_TEMP_TO_REDUCE_HEATING(cls) -> float:
@@ -172,11 +174,15 @@ class TemperatureAutomationJobFIR(AutomationJob):
             raise exc.HardwareNotFoundError("Heating PCB must be attached to Pioreactor HAT")
 
         self._sample_period_s = config.getfloat("temperature_automation", "sample_period_s", fallback=1.0)
+        if not math.isfinite(self._sample_period_s) or self._sample_period_s <= 0:
+            raise ValueError("sample_period_s must be finite and positive.")
         self._mlx_address = int(config.get("temperature_automation", "mlx_address", fallback="0x3A"), 16)
 
         # Pausing changes applied power without losing the automation's requested power.
         self.heater_duty_cycle = 0.0
         self._requested_heater_duty_cycle = 0.0
+        # Only a complete, safe sample can authorize power.
+        self._heater_duty_limit = 0.0
         self.pwm = self.setup_pwm()
 
         self.heating_pcb_tmp_driver = self._setup_heating_pcb_tmp_sensor()
@@ -191,7 +197,7 @@ class TemperatureAutomationJobFIR(AutomationJob):
         # Timers can execute the automation, so wait until the subclass is initialized.
         self.read_external_temperature_timer = RepeatedTimer(
             20,
-            self.read_heating_pcb_temperature,
+            self._monitor_heater,
             job_name=self.job_name,
             run_immediately=False,
             logger=self.logger,
@@ -215,6 +221,12 @@ class TemperatureAutomationJobFIR(AutomationJob):
 
     def on_disconnected(self) -> None:
         self._exit_event.set()
+        # Stop the physical output before waiting for an in-flight automation or I2C read.
+        if hasattr(self, "pwm"):
+            try:
+                self._inhibit_heating()
+            except Exception as e:
+                self.logger.debug(e, exc_info=True)
         super().on_disconnected()
 
         with suppress(AttributeError):
@@ -228,7 +240,13 @@ class TemperatureAutomationJobFIR(AutomationJob):
     def on_sleeping(self) -> None:
         super().on_sleeping()
         self.publish_temperature_timer.pause()
-        self._apply_heater()
+
+    def sleeping(self) -> None:
+        with self._heater_state_lock:
+            try:
+                self._set_heater_pwm(0)
+            finally:
+                super().sleeping()
 
     def on_sleeping_to_ready(self) -> None:
         super().on_sleeping_to_ready()
@@ -299,8 +317,10 @@ class TemperatureAutomationJobFIR(AutomationJob):
         return pwm
 
     def turn_off_heater(self) -> None:
-        self._update_heater(0)
-        self.pwm.clean_up()
+        try:
+            self._update_heater(0)
+        finally:
+            self.pwm.clean_up()
 
         pwm = self.setup_pwm()
         pwm.change_duty_cycle(0)
@@ -320,12 +340,33 @@ class TemperatureAutomationJobFIR(AutomationJob):
 
     def _update_heater(self, new_duty_cycle: float) -> bool:
         with self._heater_state_lock:
-            self._requested_heater_duty_cycle = clamp(0.0, round(float(new_duty_cycle), 2), 100.0)
+            if not math.isfinite(new_duty_cycle):
+                self._inhibit_heating()
+                raise ValueError("Heater duty cycle must be finite.")
+            self._requested_heater_duty_cycle = clamp(
+                0.0, round(float(new_duty_cycle), 2), self._heater_duty_limit
+            )
             return self._apply_heater()
+
+    def _inhibit_heating(self) -> None:
+        with self._heater_state_lock:
+            self._heater_limit_revision += 1
+            self._heater_duty_limit = 0.0
+            self._requested_heater_duty_cycle = 0.0
+            self._apply_heater()
+
+    def _sample_is_fresh(self) -> bool:
+        # The sensor runs at 1 Hz. Allow a missed poll without cycling the heater.
+        return self._last_sample_monotonic is not None and (
+            time.monotonic() - self._last_sample_monotonic < 3 * max(1.0, self._sample_period_s)
+        )
 
     def _apply_heater(self) -> bool:
         # Continuous FIR sensing does not require turning off the heater for inference.
         with self._heater_state_lock:
+            if self._requested_heater_duty_cycle and not self._sample_is_fresh():
+                # Do not resume a pre-pause or pre-fault command on a stale estimate.
+                self._requested_heater_duty_cycle = 0.0
             heater_may_run = (
                 self.state in (self.INIT, self.READY)
                 and not self._shutdown_started
@@ -337,13 +378,13 @@ class TemperatureAutomationJobFIR(AutomationJob):
         if self.pwm.is_cleaned_up:
             return False
 
-        self.heater_duty_cycle = duty_cycle
         try:
-            self.pwm.change_duty_cycle(self.heater_duty_cycle)
+            self.pwm.change_duty_cycle(duty_cycle)
         except (ValueError, exc.PWMError):
             if self.pwm.is_cleaned_up:
                 return False
             raise
+        self.heater_duty_cycle = duty_cycle
 
         if self.heater_duty_cycle == 0.0:
             with local_intermittent_storage("temperature_and_heating") as cache:
@@ -373,11 +414,15 @@ class TemperatureAutomationJobFIR(AutomationJob):
         return averaged_temp
 
     def _check_if_exceeds_max_temp(self, temp: float) -> float:
+        if not math.isfinite(temp):
+            raise ValueError("Invalid heating PCB temperature.")
+        if temp > self.MAX_TEMP_TO_DISABLE_HEATING:
+            self._inhibit_heating()
+
         if temp > self.MAX_TEMP_TO_SHUTDOWN:
             self.logger.error(
                 f"Temperature of heating surface exceeded {self.MAX_TEMP_TO_SHUTDOWN}℃ (currently {temp}℃). Shutting down Raspberry Pi to prevent damage."
             )
-            self._update_heater(0)
             self.blink_error_code(error_codes.PCB_TEMPERATURE_TOO_HIGH)
             from subprocess import call
 
@@ -388,18 +433,30 @@ class TemperatureAutomationJobFIR(AutomationJob):
             self.logger.warning(
                 f"Temperature of heating surface exceeded {self.MAX_TEMP_TO_DISABLE_HEATING}℃ (currently {temp}℃). Forcing heater to 0%."
             )
-            self._update_heater(0)
 
         elif temp > self.MAX_TEMP_TO_REDUCE_HEATING:
             self.logger.debug(
                 f"Temperature of heating surface exceeded {self.MAX_TEMP_TO_REDUCE_HEATING}℃ (currently {temp}℃). Reducing heater slightly."
             )
             with self._heater_state_lock:
-                self._update_heater(
-                    self._requested_heater_duty_cycle * DANGER_ZONE_DUTY_CYCLE_REDUCTION_FACTOR
+                self._heater_limit_revision += 1
+                self._heater_duty_limit = round(
+                    self._requested_heater_duty_cycle * DANGER_ZONE_DUTY_CYCLE_REDUCTION_FACTOR, 2
                 )
+                self._update_heater(self._heater_duty_limit)
 
         return temp
+
+    def _monitor_heater(self) -> None:
+        # Independent of the inference timer, which could be blocked in a sensor read.
+        if self.heater_duty_cycle and not self._sample_is_fresh():
+            self._inhibit_heating()
+            self.logger.warning("Temperature sampling stalled. Heating disabled.")
+        try:
+            self.read_heating_pcb_temperature()
+        except Exception:
+            self._inhibit_heating()
+            raise
 
     def read_heating_pcb_temperature(self) -> float:
         return self._check_if_exceeds_max_temp(self._read_heating_pcb_temperature())
@@ -411,8 +468,7 @@ class TemperatureAutomationJobFIR(AutomationJob):
         obj_temp = float(self.mlx_driver.object_temperature)
         amb_temp = float(self.mlx_driver.ambient_temperature)
 
-        with suppress(Exception):
-            self.mlx_driver.reset_data_ready()
+        self.mlx_driver.reset_data_ready()
 
         if not (math.isfinite(obj_temp) and math.isfinite(amb_temp)):
             return None
@@ -459,30 +515,39 @@ class TemperatureAutomationJobFIR(AutomationJob):
         return self._liquid_temperature_estimate
 
     def infer_temperature(self) -> None:
-        reading = self._read_mlx()
-        if reading is None:
-            return
-
         try:
+            limit_revision = self._heater_limit_revision
+            reading = self._read_mlx()
+            if reading is None:
+                if self._heater_duty_limit and not self._sample_is_fresh():
+                    self._inhibit_heating()
+                    self.logger.warning(
+                        "No fresh MLX90632 reading. Heating disabled until a valid sample arrives."
+                    )
+                return
+
             pcb_temp = self.read_heating_pcb_temperature()
-        except exc.HardwareNotFoundError:
-            return
-
-        mlx_object_temp, mlx_ambient_temp = reading
-
-        try:
+            mlx_object_temp, mlx_ambient_temp = reading
             volume_ml = bioreactor.get_bioreactor_value(self.experiment, "current_volume_ml")
             unlagged = self._compute_unlagged_temperature(
                 mlx_object_temp, mlx_ambient_temp, pcb_temp, volume_ml
             )
+            if not math.isfinite(unlagged):
+                raise ValueError("Invalid liquid temperature estimate.")
             inferred_temperature = self._apply_lag(unlagged, volume_ml)
 
             self.temperature = structs.Temperature(
                 temperature=round(inferred_temperature, 3),
                 timestamp=current_utc_datetime(),
             )
+            if pcb_temp <= self.MAX_TEMP_TO_REDUCE_HEATING:
+                with self._heater_state_lock:
+                    # An older sample cannot undo a newer safety decision by the independent timer.
+                    if self._heater_limit_revision == limit_revision:
+                        self._heater_duty_limit = 100.0
             self._set_latest_temperature(self.temperature)
         except Exception as e:
+            self._inhibit_heating()
             self.logger.debug(e, exc_info=True)
             self.logger.error(e)
 
@@ -492,7 +557,9 @@ class TemperatureAutomationJobFIR(AutomationJob):
         self.latest_temperature_at = temperature.timestamp
 
         if self.state == self.READY or self.state == self.INIT:
-            self.run_once(wait_for_ready=False, allowed_states=(self.READY, self.INIT))
+            event = self.run_once(wait_for_ready=False, allowed_states=(self.READY, self.INIT))
+            if isinstance(event, events.ErrorOccurred):
+                self._inhibit_heating()
 
     def execute(self) -> structs.AutomationEvent | None:
         return None
@@ -546,6 +613,8 @@ class Thermostat(TemperatureAutomationJobFIR):
 
     def set_target_temperature(self, target_temperature: float | str) -> None:
         target_temperature = float(target_temperature)
+        if not math.isfinite(target_temperature):
+            raise ValueError("Target temperature must be finite.")
         self.target_temperature = self._clamp_target_temperature(target_temperature)
         self.pid.set_setpoint(self.target_temperature)
 
